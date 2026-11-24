@@ -143,11 +143,13 @@
               predefined-parameters: |-
                 PLATFORM=linux/amd64
                 SHORT_GIT_COMMIT=${{SHORT_GIT_COMMIT}}
+                EXPECTED_GIT_COMMIT=${{GIT_COMMIT}}
             - name: build-juju-linux-arm64
               current-parameters: true
               predefined-parameters: |-
                 PLATFORM=linux/arm64
                 SHORT_GIT_COMMIT=${{SHORT_GIT_COMMIT}}
+                EXPECTED_GIT_COMMIT=${{GIT_COMMIT}}
       - multijob:
           name: "Streams Generation and OCI Images"
           condition: SUCCESSFUL
@@ -157,6 +159,7 @@
               current-parameters: true
               predefined-parameters: |-
                 SHORT_GIT_COMMIT=${{SHORT_GIT_COMMIT}}
+                EXPECTED_GIT_COMMIT=${{GIT_COMMIT}}
             - name: generate-agent-testing-streams
               current-parameters: true
               predefined-parameters: |-

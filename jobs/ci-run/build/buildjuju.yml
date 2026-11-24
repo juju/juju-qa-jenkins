@@ -46,11 +46,16 @@
           default: ""
           description: "Label to use in naming build artefacts."
           name: LABEL
+      - string:
+          default: ""
+          description: "Full git SHA resolved by the parent ci-build-juju job, used to validate the source payload identity."
+          name: EXPECTED_GIT_COMMIT
     builders:
       - common
       - set-common-environment
       - install-common-tools
       - get-s3-source-payload
+      - detect-operator-rock-source
       - setup-go-environment
       - set-build-description:
           GOVERSION: "${{GOVERSION}}"
@@ -89,6 +94,23 @@
           steps:
             - upload-s3-agent-binaries:
                 platform: ${{PLATFORM}}
+      # The chiselled operator rock is packed only on the native amd64
+      # builder of a rock-enabled source, after the generic binary, snap
+      # and agent artefact work above has completed. The arm64 instance
+      # ends after its existing generic artifact work and never packs a
+      # rock, an OCI tag or a manifest member.
+      - conditional-step:
+          condition-kind: and
+          condition-operands:
+            - condition-kind: regex-match
+              label: "$PLATFORM"
+              regex: "^linux/amd64$"
+            - condition-kind: strings-match
+              condition-string1: "$OPERATOR_ROCK_ENABLED"
+              condition-string2: "true"
+          steps:
+            - ensure-aws-credentials
+            - pack-and-publish-operator-rock
 
 - builder:
     name: "make-windows-installer"
@@ -224,6 +246,10 @@
           regex: ^\S{{7}}$
           msg: Enter a valid 7 char git sha
       - string:
+          default: ""
+          description: "Full git SHA resolved by the parent ci-build-juju job, used to validate the source payload identity."
+          name: EXPECTED_GIT_COMMIT
+      - string:
           default: "linux/amd64 linux/arm64"
           description: "Space seperated list of Go Platforms to build the OCI images for"
           name: BUILD_PLATFORMS
@@ -232,6 +258,7 @@
       - set-common-environment
       - install-common-tools
       - get-s3-source-payload
+      - detect-operator-rock-source
       - setup-go-environment
       - set-build-description:
           GOVERSION: "${{GOVERSION}}"
@@ -245,15 +272,42 @@
           cat build.properties
       - inject:
           properties-file: build.properties
-      - install-docker
-      - ensure-aws-credentials
-      - docker-ecr-login
-      - get-s3-build-payload-packaging:
-          platforms: "${{BUILD_PLATFORMS}}"
-      - host-src-command:
-          src_command: !include-raw-verbatim: ../scripts/snippet_setup_ecr_public.sh
-      - host-src-command:
-          src_command: !include-raw-verbatim: ../scripts/snippet_caas-jujud-operator.sh
+      # Rock-enabled branch: the native amd64 build job already packed and
+      # verified the rock from the source payload and published a
+      # deterministic amd64 staging tag. This job only validates the source
+      # identity and promotes the verified staging digest to the single
+      # final build-qualified QA tag. No Docker, no binary payload unpack
+      # and no Dockerfile producer run on this branch.
+      - conditional-step:
+          condition-kind: strings-match
+          condition-string1: "$OPERATOR_ROCK_ENABLED"
+          condition-string2: "true"
+          steps:
+            - ensure-aws-credentials
+            - host-src-command:
+                src_command: !include-raw-verbatim: ../scripts/snippet_setup_ecr_public.sh
+            - promote-operator-rock
+      # Legacy branch: needed for older Juju versions that do not ship a
+      # rock definition; they keep the retained Docker image path. Matched
+      # as "not a verified rock source" rather than strictly "false", so
+      # any unexpected value of OPERATOR_ROCK_ENABLED still publishes an
+      # image through the Docker path instead of skipping publication.
+      - conditional-step:
+          condition-kind: not
+          condition-operand:
+            condition-kind: strings-match
+            condition-string1: "$OPERATOR_ROCK_ENABLED"
+            condition-string2: "true"
+          steps:
+            - install-docker
+            - ensure-aws-credentials
+            - docker-ecr-login
+            - get-s3-build-payload-packaging:
+                platforms: "${{BUILD_PLATFORMS}}"
+            - host-src-command:
+                src_command: !include-raw-verbatim: ../scripts/snippet_setup_ecr_public.sh
+            - host-src-command:
+                src_command: !include-raw-verbatim: ../scripts/snippet_caas-jujud-operator.sh
 
 - builder:
     name: "create-build-payload-tarballs"
@@ -432,3 +486,48 @@
             ${{agent_binary_name}} \
             ${{jujuc_name}} \
             ${{jujud_shim_name}}
+
+# Decide whether the image job builds jujud-operator as a chiselled rock
+# or through the legacy Docker path, by inspecting the unpacked source
+# payload; the decision is injected as OPERATOR_ROCK_ENABLED. A rock
+# definition without valid build metadata fails before any rock build
+# starts.
+# Expected pre-requisites:
+# - get-s3-source-payload has been called before this builder.
+- builder:
+    name: "detect-operator-rock-source"
+    builders:
+      - shell: !include-raw-verbatim: ../scripts/detect-operator-rock-source.sh
+      - inject:
+          properties-file: operator-rock.properties
+      - shell: |-
+          #!/bin/bash
+          set -eu
+
+          rm -f operator-rock.properties
+
+# Publish the amd64 jujud-operator rock for this source so the image job
+# can promote it to the final build-qualified QA tag.
+# Expected pre-requisites:
+# - get-s3-source-payload and detect-operator-rock-source have been called
+#   for the same source payload;
+# - ensure-aws-credentials has been called before this builder.
+- builder:
+    name: "pack-and-publish-operator-rock"
+    builders:
+      - host-src-command:
+          src_command: !include-raw-verbatim: ../scripts/pack-and-publish-operator-rock.sh
+
+# Publish the final build-qualified QA tag (the Juju version) for this
+# source from the verified amd64 staging image that the rock builder
+# published.
+# Expected pre-requisites:
+# - get-s3-source-payload and detect-operator-rock-source have been called
+#   for the same source payload;
+# - ensure-aws-credentials and snippet_setup_ecr_public have been called
+#   before this builder.
+- builder:
+    name: "promote-operator-rock"
+    builders:
+      - host-src-command:
+          src_command: !include-raw-verbatim: ../scripts/promote-operator-rock.sh
