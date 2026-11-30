@@ -2,99 +2,93 @@
 set +x
 set -euo pipefail
 
-qa=2eebf55a-1e02-45d8-a299-02aed8aea00b
-report=false
+export qa_account_name='Juju QA' qa_region=eastus
+legacy=''
 case "$#:${1:-}" in
-  0:) ;;
+  0:) report=false ;;
   1:--report-qa) report=true ;;
   *) echo 'Usage: azure-cleanup.sh [--report-qa]' >&2; exit 2 ;;
 esac
 
-# Reject empty or multiple JSON documents, even if the CLI returned success.
-read_az() {
-  local response
-  response=$(az "$@" --output json) || return
-  jq -ces 'if length == 1 then .[0] else error("incomplete response") end' <<< "$response"
-}
-
-group_names() {
-  jq -r --arg sub "$1" --arg region "$2" '
-    def expected_id: "/subscriptions/" + $sub + "/resourceGroups/" + .name;
-    if type != "array" or any(.[]; (.name | test("^[\\w().-]{1,90}\\z") | not) or
-        (.id | ascii_downcase) != (expected_id | ascii_downcase)) or
-        (map(.name | ascii_downcase) | unique | length) != length
-    then error("unexpected group inventory") else .[] end |
-    select((.id | contains("juju-")) and ($region == "" or (.location | ascii_downcase) == $region)) | .name'
-}
-
-oldest_resource() {
-  local sub=$1 group=$2 region=$3
-  read_az resource list --subscription "$sub" --resource-group "$group" |
-    jq -r --arg prefix "/subscriptions/$sub/resourceGroups/$group/providers/" --arg region "$region" '
-      def epoch:
-        if test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)\\z")
-        then .[:19] + "Z" else error("invalid creation time") end |
-        . as $stamp | fromdate | if todate == $stamp then . else error("invalid date") end;
-      if type != "array" or any(.[]; (.id | ascii_downcase | startswith($prefix | ascii_downcase) | not))
-        then error("unexpected resource inventory")
-      elif $region != "" and any(.[]; (has("createdTime") | not) or (.location | ascii_downcase) != $region)
-        then null
-      else map(.createdTime | select(. != null) | epoch) | min end'
-}
-
-old_enough() {
-  [[ $1 != null ]] && (( ($2 - $1) / 3600 > 3 ))
-}
-
-clean_subscription() {
-  local sub=$1 region=${2:-} groups group oldest current now
-  local candidates=()
-  read_az account show --subscription "$sub" | jq -e --arg sub "$sub" \
-    '(.id | ascii_downcase) == ($sub | ascii_downcase) and .state == "Enabled"' >/dev/null
-  groups=$(read_az group list --subscription "$sub" | group_names "$sub" "$region")
-  # Finish discovery before deleting anything in this subscription.
-  while IFS= read -r group; do
-    [[ -n $group ]] || continue
-    oldest=$(oldest_resource "$sub" "$group" "$region")
-    now=$(date -u +%s)
-    if old_enough "$oldest" "$now"; then
-      candidates+=("$group")
-    fi
-  done <<< "$groups"
-
-  for group in "${candidates[@]}"; do
-    if "$report"; then
-      echo "would delete $sub/$group"
-      continue
-    fi
-    if [[ -n $region ]]; then
-      current=$(read_az group show --subscription "$sub" --resource-group "$group" | jq -c '[.]' | group_names "$sub" "$region")
-      [[ $current == "$group" ]] || continue
-      oldest=$(oldest_resource "$sub" "$group" "$region")
-      now=$(date -u +%s)
-      old_enough "$oldest" "$now" || continue
-    fi
-    echo "deleting $sub/$group"
-    az group delete --subscription "$sub" --resource-group "$group" \
-      -f Microsoft.Compute/virtualMachineScaleSets -f Microsoft.Compute/virtualMachines -y
-  done
-}
-
+uuid='^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
 if ! "$report"; then
-  for tool in jq yq; do
-    command -v "$tool" >/dev/null || sudo snap install "$tool"
-  done
+  command -v yq >/dev/null || sudo snap install yq
   creds="$CLOUD_CITY/credentials.yaml"
-  legacy=$(yq -er '.credentials.azure.credentials.subscription-id' < "$creds")
-  if [[ ! $legacy =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ || ${legacy,,} == "$qa" ]]; then
-    echo 'Unsafe legacy subscription' >&2; exit 1
-  fi
+  legacy=$(uuid=$uuid yq -er '.credentials.azure.credentials.subscription-id | select(test(strenv(uuid)))' < "$creds")
   client=$(yq -er '.credentials.azure.credentials.application-id' < "$creds")
   password=$(yq -er '.credentials.azure.credentials.application-password' < "$creds")
+  AZURE_CONFIG_DIR=$(mktemp -d); export AZURE_CONFIG_DIR
+  trap 'rm -rf -- "$AZURE_CONFIG_DIR"' EXIT
   if ! az login --service-principal -u "$client" -p "$password" --tenant "$AZURE_TENANT" --output none >/dev/null 2>&1; then
-    echo 'Azure service-principal login failed' >&2; exit 1
+    echo 'Azure login failed' >&2; exit 1
   fi
-  unset client password
-  clean_subscription "$legacy"
+  unset password
 fi
-clean_subscription "$qa" eastus
+qa=$(az account show --subscription "$qa_account_name" --output json | uuid=$uuid yq -p=json -er 'select(.name == strenv(qa_account_name) and .state == "Enabled") | .id | select(test(strenv(uuid)))')
+[[ $qa =~ $uuid && ${qa,,} != "${legacy,,}" ]] || { echo 'Unsafe QA subscription' >&2; exit 1; }
+
+# Print one tab-separated row per Azure record; fail if the command or parsing fails.
+list_rows() {
+  local fields=$1; shift
+  az "$@" --output json | yq ea -p=json -r '
+    [.] | select(length == 1 and (.[0] | tag) == "!!seq") // error("expected Azure list") |
+    .[0][] |
+    '"$fields"' |
+    (select(all_c(to_string | test("[[:cntrl:]]") | not)) // error("invalid Azure row")) |
+    @tsv'
+}
+
+# Print true if all members are in scope and at least one is four hours old or older.
+old_enough() {
+  local prefix="/subscriptions/${1,,}/resourcegroups/${2,,}/providers/" region=$3
+  local rows id location dated created old=false
+  local member_path='^[^/]+(/[^/]+/[^/]+)+$' # provider followed by type/name pairs
+  rows=$(list_rows '[.id, (.location // "-"), has("createdTime"), ((.createdTime | select(. != null) | to_unix) // "-")]' \
+    resource list --subscription "$1" --resource-group "$2") || return
+  while IFS=$'\t' read -r id location dated created; do
+    [[ ${id,,} == "$prefix"* && ${id:${#prefix}} =~ $member_path && $dated == true &&
+       ( -z $region || ${location,,} == "$region" ) ]] || { echo false; return; }
+    if [[ $created != - ]] && (( created <= cutoff )); then old=true; fi
+  done <<< "$rows"
+  echo "$old"
+}
+
+# Preview matching groups or queue them for deletion after both subscriptions are scanned.
+clean_subscription() {
+  local sub=$1 region=${2:-} groups group id location eligible
+  groups=$(list_rows '[.id, .name, .location]' group list --subscription "$sub")
+  while IFS=$'\t' read -r id group location; do
+    [[ $group =~ ^[[:alnum:]_.\(\)-]+$ ]] || continue
+    [[ $id == *juju-* ]] || continue
+    [[ ${id,,} == "/subscriptions/${sub,,}/resourcegroups/${group,,}" ]] || continue
+    [[ -z $region || ${location,,} == "$region" ]] || continue
+    eligible=$(old_enough "$sub" "$group" "$region")
+    if [[ $eligible != true ]]; then
+      echo "skipping $group"
+    elif "$report"; then
+      echo "would delete $sub/$group"
+    else
+      targets+=("$sub/$group")
+    fi
+  done <<< "$groups"
+}
+
+cutoff=$(date -u +%s); cutoff=$((cutoff - 4 * 3600))
+targets=()
+if ! "$report"; then clean_subscription "$legacy"; fi
+clean_subscription "$qa" "$qa_region"
+
+# Both subscriptions have been scanned. Recheck QA immediately before deletion.
+for target in "${targets[@]}"; do
+  sub=${target%%/*}; group=${target#*/}
+  if [[ $sub == "$qa" ]]; then
+    current=$(az group show --subscription "$sub" --resource-group "$group" --output json |
+      id="/subscriptions/$sub/resourceGroups/$group" name=$group yq -p=json -r '
+        (.id | downcase) == (strenv(id) | downcase) and .name == strenv(name) and (.location | downcase) == strenv(qa_region)')
+    [[ $current == true ]] || { echo "skipping $group"; continue; }
+    eligible=$(old_enough "$sub" "$group" "$qa_region")
+    [[ $eligible == true ]] || { echo "skipping $group"; continue; }
+  fi
+  echo "deleting $target"
+  az group delete --subscription "$sub" --resource-group "$group" -f Microsoft.Compute/virtualMachineScaleSets -f Microsoft.Compute/virtualMachines -y
+done
