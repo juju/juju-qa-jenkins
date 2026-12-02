@@ -3,7 +3,7 @@ set +x
 set -euo pipefail
 
 export qa_account_name='Juju QA' qa_region=eastus
-legacy=''
+configured_subscription=''
 case "$#:${1:-}" in
   0:) report=false ;;
   1:--report-qa) report=true ;;
@@ -14,7 +14,7 @@ uuid='^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$'
 if ! "$report"; then
   command -v yq >/dev/null || sudo snap install yq
   creds="$CLOUD_CITY/credentials.yaml"
-  legacy=$(uuid=$uuid yq -er '.credentials.azure.credentials.subscription-id | select(test(strenv(uuid)))' < "$creds")
+  configured_subscription=$(uuid=$uuid yq -er '.credentials.azure.credentials.subscription-id | select(test(strenv(uuid)))' < "$creds")
   client=$(yq -er '.credentials.azure.credentials.application-id' < "$creds")
   password=$(yq -er '.credentials.azure.credentials.application-password' < "$creds")
   AZURE_CONFIG_DIR=$(mktemp -d); export AZURE_CONFIG_DIR
@@ -25,7 +25,7 @@ if ! "$report"; then
   unset password
 fi
 qa=$(az account show --subscription "$qa_account_name" --output json | uuid=$uuid yq -p=json -er 'select(.name == strenv(qa_account_name) and .state == "Enabled") | .id | select(test(strenv(uuid)))')
-[[ $qa =~ $uuid && ${qa,,} != "${legacy,,}" ]] || { echo 'Unsafe QA subscription' >&2; exit 1; }
+[[ $qa =~ $uuid && ${qa,,} != "${configured_subscription,,}" ]] || { echo 'Unsafe QA subscription' >&2; exit 1; }
 
 # Print one tab-separated row per Azure record; fail if the command or parsing fails.
 list_rows() {
@@ -54,7 +54,7 @@ old_enough() {
 }
 
 # Preview matching groups or queue them for deletion after both subscriptions are scanned.
-clean_subscription() {
+collect_candidate_groups() {
   local sub=$1 region=${2:-} groups group id location eligible
   groups=$(list_rows '[.id, .name, .location]' group list --subscription "$sub")
   while IFS=$'\t' read -r id group location; do
@@ -75,8 +75,8 @@ clean_subscription() {
 
 cutoff=$(date -u +%s); cutoff=$((cutoff - 4 * 3600))
 targets=()
-if ! "$report"; then clean_subscription "$legacy"; fi
-clean_subscription "$qa" "$qa_region"
+if ! "$report"; then collect_candidate_groups "$configured_subscription"; fi
+collect_candidate_groups "$qa" "$qa_region"
 
 # Both subscriptions have been scanned. Recheck QA immediately before deletion.
 for target in "${targets[@]}"; do
