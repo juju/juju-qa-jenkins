@@ -118,7 +118,9 @@ if ! command -v podman >/dev/null 2>&1; then
     sudo apt-get install -y podman
 fi
 if ! snap list rockcraft >/dev/null 2>&1; then
-    sudo snap install rockcraft --channel=latest/stable
+    # Rockcraft is a classic-confinement snap; the install refuses without
+    # --classic. A refresh of an installed classic snap does not need it.
+    sudo snap install rockcraft --channel=latest/stable --classic
 else
     sudo snap refresh rockcraft --channel=latest/stable || true
 fi
