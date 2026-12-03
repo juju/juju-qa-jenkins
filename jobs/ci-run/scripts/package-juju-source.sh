@@ -109,6 +109,27 @@ INTEGRATION_COVERAGE_COLLECT_URL=${INTEGRATION_COVERAGE_COLLECT_URL:-}
 UNIT_COVERAGE_COLLECT_URL=${UNIT_COVERAGE_COLLECT_URL:-}
 EOF
 
+# Stamp the identity of this source into the tarball for the rock build:
+# the Rockcraft build runs in a managed LXD instance that does not see
+# Jenkins environment variables, and the tarball omits .git, so
+# rocks/jujud-operator/.ci-build-info is the only way the rock — and the
+# promotion job — can learn which commit and version it was built from.
+# Written only for sources with the rock definition; legacy sources stay
+# on the retained Docker image path.
+if [ -f "${full_path}/rocks/jujud-operator/rockcraft.yaml" ]; then
+    cat > "${full_path}/rocks/jujud-operator/.ci-build-info" <<EOF
+GIT_COMMIT=${GIT_COMMIT}
+SHORT_GIT_COMMIT=${SHORT_GIT_COMMIT}
+JUJU_BUILD_NUMBER=${JUJU_BUILD_NUMBER}
+JUJU_VERSION=${JUJU_VERSION}
+JUJU_GOMOD_MODE=${JUJU_GOMOD_MODE}
+PULL_OCI_REGISTRY=public.ecr.aws/jujuqabot/build-${SHORT_GIT_COMMIT}
+GIT_TREE_STATE=archive
+EOF
+    echo "Rock-enabled source: generated rocks/jujud-operator/.ci-build-info"
+    cat "${full_path}/rocks/jujud-operator/.ci-build-info"
+fi
+
 tar cfJ "${JUJU_SRC_TARBALL}" \
     --exclude .git --exclude .bzr --exclude .hg \
     -C "${GOPATH}" ./
