@@ -28,11 +28,20 @@
           COVERAGE_ENABLED=${{COVERAGE_ENABLED}}
           INTEGRATION_COVERAGE_COLLECT_URL=${{INTEGRATION_COVERAGE_COLLECT_URL:-}}
           UNIT_COVERAGE_COLLECT_URL=${{UNIT_COVERAGE_COLLECT_URL:-}}
+          SOURCE_PAYLOAD_SHA256=${{SOURCE_PAYLOAD_SHA256:-}}
           EOF
 
           cat buildvars
 
+          # Rock-capable payloads travel with the generated .juju-build-info
+          # sidecar package-juju-source wrote next to the tarball; legacy
+          # payloads have none. The consumer verifies the archive against the
+          # sidecar before extraction and materialises the record at the
+          # source root.
           FILES_OF_INTEREST="${{WORKSPACE}}/${{JUJU_SRC_TARBALL}} buildvars"
+          if [ -f "${{WORKSPACE}}/.juju-build-info" ]; then
+              FILES_OF_INTEREST="${{FILES_OF_INTEREST}} ${{WORKSPACE}}/.juju-build-info"
+          fi
           s3cmd --config $S3_CFG \
               put \
               --no-progress \
@@ -152,24 +161,57 @@
               --force \
               --exclude="*" \
               --include="${{JUJU_SRC_TARBALL}}" \
+              --include=".juju-build-info" \
               s3://juju-qa-data/ci-run/build-${{SHORT_GIT_COMMIT}}/src/ \
               ./
-      - shell: |-
-          #!/bin/bash
-          set -e
-          touch juju-src.properties
-
-          tar xf "${{JUJU_SRC_TARBALL}}" -C "${{WORKSPACE}}"
-          echo "JUJU_SRC_PATH=${{WORKSPACE}}/src/github.com/juju/juju" >> juju-src.properties
-
-          echo "Juju source properties being injected"
-          cat juju-src.properties
+      # Verify the archive against the .juju-build-info sidecar before
+      # extraction, unpack the source and materialise the record at the
+      # source root for detect-operator-rock-source and the rock build.
+      - shell: !include-raw-verbatim: ../ci-run/scripts/materialise-juju-build-info.sh
       - inject:
           properties-file: juju-src.properties
       - shell: |-
           #!/bin/bash
           set -e
           rm -rf juju-src.properties
+
+# put-s3-operator-rock-archive transfers the native amd64 rock produced by
+# the credential-free binary build to the separate image publisher job. The
+# publisher validates the archive identity again before using ECR credentials.
+- builder:
+    name: put-s3-operator-rock-archive
+    builders:
+      - install-s3cmd
+      - get-s3-creds
+      - shell: |-
+          #!/bin/bash
+          set -eu
+
+          archive="${{BUILD_DIR}}/rocks/jujud-operator_${{JUJU_VERSION}}_amd64.rock"
+          if [ ! -f "$archive" ]; then
+              echo "operator rock archive is missing: $archive" >&2
+              exit 1
+          fi
+          s3cmd --config "$S3_CFG" put --no-progress "$archive" \
+              "s3://juju-qa-data/ci-run/build-${{SHORT_GIT_COMMIT}}/operator-rock/"
+
+# get-s3-operator-rock-archive retrieves the archive for the image publisher.
+# It deliberately has no dependency on the source Makefile; verification of
+# the downloaded archive happens before the job installs cloud credentials.
+- builder:
+    name: get-s3-operator-rock-archive
+    builders:
+      - install-s3cmd
+      - get-s3-creds
+      - shell: |-
+          #!/bin/bash
+          set -eu
+
+          archive="jujud-operator_${{JUJU_VERSION}}_amd64.rock"
+          mkdir -p "${{BUILD_DIR}}/rocks"
+          s3cmd --config "$S3_CFG" get --force --no-progress \
+              "s3://juju-qa-data/ci-run/build-${{SHORT_GIT_COMMIT}}/operator-rock/$archive" \
+              "${{BUILD_DIR}}/rocks/$archive"
 
 # get-s3-build-payload-packaging is a utility builder for fetching a list of
 # architecture builds for Juju. This builder will unpack the binaries into

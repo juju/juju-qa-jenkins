@@ -24,3 +24,9 @@ jobs:
         run: |
           STATIC_ANALYSIS_JOB=test_static_analysis_yaml make static-analysis
         shell: bash
+
+      - name: "Operator rock promotion contract"
+        run: |
+          cd tests
+          ./main.sh operator_rock_promotion
+        shell: bash

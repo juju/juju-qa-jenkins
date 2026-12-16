@@ -31,3 +31,6 @@ venv.bak/
 *.private.yaml
 
 _build/
+
+# Test-suite work directories (tests/main.sh keeps them behind on failure)
+tests/tmp.*/

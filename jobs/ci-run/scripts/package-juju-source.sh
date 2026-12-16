@@ -109,6 +109,37 @@ INTEGRATION_COVERAGE_COLLECT_URL=${INTEGRATION_COVERAGE_COLLECT_URL:-}
 UNIT_COVERAGE_COLLECT_URL=${UNIT_COVERAGE_COLLECT_URL:-}
 EOF
 
+# The tarball must never embed the generated build-info record: a tarball
+# cannot contain its own final digest, and the consumer must verify the
+# archive bytes against the sidecar before extraction.
 tar cfJ "${JUJU_SRC_TARBALL}" \
     --exclude .git --exclude .bzr --exclude .hg \
+    --exclude .juju-build-info \
     -C "${GOPATH}" ./
+
+# Stamp the identity of this source for the rock build. The Rockcraft build
+# runs in a managed LXD instance that does not see Jenkins environment
+# variables, and the tarball omits .git, so a rock-capable source needs the
+# generated .juju-build-info record to learn which commit and version it was
+# built from. The record travels as an S3 sidecar next to the tarball, never
+# inside it. A source without the root rockcraft.yaml is legacy: it gets no
+# sidecar and keeps the retained Docker image path.
+if [ -f "${full_path}/rockcraft.yaml" ]; then
+    SOURCE_PAYLOAD_SHA256=$(sha256sum "${WORKSPACE}/${JUJU_SRC_TARBALL}" | cut -d ' ' -f1)
+    echo "SOURCE_PAYLOAD_SHA256=${SOURCE_PAYLOAD_SHA256}" >> "${PROPS_PATH}"
+    cat > "${WORKSPACE}/.juju-build-info" <<EOF
+FORMAT_VERSION=1
+GIT_COMMIT=${GIT_COMMIT}
+SHORT_GIT_COMMIT=${SHORT_GIT_COMMIT}
+JUJU_BUILD_NUMBER=${JUJU_BUILD_NUMBER}
+JUJU_VERSION=${JUJU_VERSION}
+JUJU_GOMOD_MODE=${JUJU_GOMOD_MODE}
+PULL_OCI_REGISTRY=public.ecr.aws/jujuqabot/build-${SHORT_GIT_COMMIT}
+GIT_TREE_STATE=archive
+SOURCE_PAYLOAD_SHA256=${SOURCE_PAYLOAD_SHA256}
+EOF
+    echo "Rock-enabled source: generated the .juju-build-info sidecar for ${JUJU_SRC_TARBALL}"
+    cat "${WORKSPACE}/.juju-build-info"
+else
+    echo "No root rock definition; keeping the legacy operator-image path without a build-info sidecar"
+fi
