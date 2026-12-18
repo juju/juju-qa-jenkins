@@ -8,6 +8,7 @@ suites:
   authorized_keys:
   - test_bootstrap_authorized_keys
   - test_migrate_authorized_keys
+  - test_ssh_proxy_cross_controller
   - test_user_ssh_keys
   bootstrap:
   - test_bootstrap_simplestream
